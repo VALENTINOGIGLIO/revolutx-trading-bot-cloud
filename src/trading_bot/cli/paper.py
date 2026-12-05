@@ -644,9 +644,9 @@ def run_paper(
             step_size=coin_step,
             position_sizer=pair_sizer,
             atr_stop_mult=Decimal("3.2"),
-            chandelier_atr_mult=Decimal("6.0"),
+            chandelier_atr_mult=Decimal("5.5"),
             breakout_period=14,
-            ema_macro=150,
+            ema_macro=200,
         )
         strategies_by_pair[p_norm] = pair_strat
         strategies_by_pair[p_disp] = pair_strat
