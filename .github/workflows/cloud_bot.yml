@@ -65,7 +65,7 @@ jobs:
           REVOLUTX_PRIVATE_KEY: ${{ secrets.REVOLUTX_PRIVATE_KEY }}
           TELEGRAM_AUTH_USERS_JSON: ${{ secrets.TELEGRAM_AUTH_USERS_JSON }}
 
-      - name: Run AMV-TrendBreak 4h Strategy Cycle
+      - name: Run AMV-TrendBreak 2h Strategy Cycle
         timeout-minutes: 310
         continue-on-error: true
         env:
@@ -81,7 +81,7 @@ jobs:
           TRADING_PAIRS: ${{ github.event.inputs.trading_pairs || 'SOL/EUR,ETH/EUR,BTC/EUR' }}
         run: |
           echo "=========================================================="
-          echo "🚀 Avvio ciclo cloud 4h AMV-TrendBreak su Revolut X"
+          echo "🚀 Avvio ciclo cloud 2h AMV-TrendBreak su Revolut X"
           echo "Modalita: $TRADING_MODE | Exchange: Revolut X (0.00% Maker fee)"
           echo "Coppie: $TRADING_PAIRS"
           echo "UTC Time: $(date -u)"
@@ -89,7 +89,7 @@ jobs:
           PYTHONPATH=src python3 -m trading_bot.cli.paper \
             --pair "$TRADING_PAIRS" \
             --balance 150.0 \
-            --timeframe 4h \
+            --timeframe 2h \
             --exchange revolutx \
             --iterations 300 \
             --live \

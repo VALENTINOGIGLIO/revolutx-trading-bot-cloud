@@ -338,6 +338,7 @@ def compute_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     data['ema_9'] = calculate_ema(close, 9)
     data['ema_21'] = calculate_ema(close, 21)
     data['ema_50'] = calculate_ema(close, 50)
+    data['ema_150'] = calculate_ema(close, 150)
     data['ema_200'] = calculate_ema(close, 200)
 
     # 2. ATR & NATR

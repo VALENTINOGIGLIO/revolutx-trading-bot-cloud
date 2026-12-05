@@ -163,6 +163,7 @@ class AMVTrendBreakStrategy:
         atr_stop_mult: Union[Decimal, float] = Decimal("2.2"),
         chandelier_atr_mult: Union[Decimal, float] = Decimal("5.5"),
         breakout_period: int = 20,
+        ema_macro: int = 200,
         enable_tp1: bool = False,
         exit_on_ema21: bool = False,
     ):
@@ -177,6 +178,7 @@ class AMVTrendBreakStrategy:
         self.atr_stop_mult = Decimal(str(atr_stop_mult))
         self.chandelier_atr_mult = Decimal(str(chandelier_atr_mult))
         self.breakout_period = int(breakout_period)
+        self.ema_macro = int(ema_macro)
         self.enable_tp1 = bool(enable_tp1)
         self.exit_on_ema21 = bool(exit_on_ema21)
 
@@ -411,13 +413,14 @@ class AMVTrendBreakStrategy:
         if not risk_check.allowed or risk_check.risk_multiplier <= 0.0:
             return None
 
-        # Condition 1: Macro Trend (Close > EMA 200)
+        # Condition 1: Macro Trend (Close > EMA macro, default 200)
         c_val = float(last["close"])
-        ema_200 = float(last["ema_200"])
+        ema_col = f"ema_{self.ema_macro}" if f"ema_{self.ema_macro}" in last else "ema_200"
+        ema_macro_val = float(last[ema_col])
         rsi_val = float(last["rsi_14"])
         
         # DEBUG PRINT
-        if c_val <= ema_200:
+        if c_val <= ema_macro_val:
             return None
 
         # Condition 2: Tactical Alignment (EMA 9 > EMA 21 > EMA 50 and Close > EMA 9)

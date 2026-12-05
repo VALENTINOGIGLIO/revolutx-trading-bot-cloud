@@ -636,16 +636,17 @@ def run_paper(
             phase_2_risk_pct=0.04,
             phase_2_max_allocation_pct=0.3333,
             default_step_size=coin_step,
-            atr_multiplier=Decimal("2.2"),
+            atr_multiplier=Decimal("3.2"),
         )
         pair_strat = AMVTrendBreakStrategy(
             default_symbol=p_disp,
             exchange_min_notional=min_notional_dec,
             step_size=coin_step,
             position_sizer=pair_sizer,
-            atr_stop_mult=Decimal("2.2"),
-            chandelier_atr_mult=Decimal("5.5"),
-            breakout_period=20,
+            atr_stop_mult=Decimal("3.2"),
+            chandelier_atr_mult=Decimal("6.0"),
+            breakout_period=14,
+            ema_macro=150,
         )
         strategies_by_pair[p_norm] = pair_strat
         strategies_by_pair[p_disp] = pair_strat
@@ -982,11 +983,15 @@ def run_paper(
                     px_f = float(current_price)
                     if not df_ind.empty:
                         last_ind = df_ind.iloc[-1]
-                        ema_200 = float(last_ind.get("ema_200", 0.0))
+                        ema_macro_col = f"ema_{getattr(strategy, 'ema_macro', 200)}"
+                        if ema_macro_col not in last_ind:
+                            ema_macro_col = "ema_200"
+                        ema_200 = float(last_ind.get(ema_macro_col, 0.0))
                         ema_9 = float(last_ind.get("ema_9", 0.0))
                         ema_21 = float(last_ind.get("ema_21", 0.0))
                         ema_50 = float(last_ind.get("ema_50", 0.0))
-                        kc_upper = float(last_ind.get("kc_upper", 0.0))
+                        kc_col = "kc_14_upper" if (getattr(strategy, "breakout_period", 20) == 14 and "kc_14_upper" in last_ind) else "kc_upper"
+                        kc_upper = float(last_ind.get(kc_col, 0.0))
                         adx = float(last_ind.get("adx_14", 0.0))
                         plus_di = float(last_ind.get("plus_di", 0.0))
                         minus_di = float(last_ind.get("minus_di", 0.0))

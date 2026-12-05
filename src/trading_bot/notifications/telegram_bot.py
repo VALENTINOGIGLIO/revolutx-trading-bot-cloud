@@ -1425,14 +1425,14 @@ class TelegramBotListener:
         recent = rows[-5:]
         lines = [f"📜 *ULTIMI {len(recent)} TRADE ESEGUITI*:\n"]
         for t in reversed(recent):
-            side = t.get("side", "").upper()
+            side = (t.get("side") or t.get("action") or "").upper()
             badge = "🟢 BUY" if side == "BUY" else "🔴 SELL"
             sym = t.get("symbol", "")
             px = t.get("fill_price") or t.get("price", "0")
-            qty = t.get("quantity", "0")
+            qty = t.get("quantity") or t.get("size") or "0"
             ts = t.get("timestamp", "")[:19]
-            pnl = t.get("realized_pnl", "")
-            pnl_info = f" | PnL: `€{pnl}`" if pnl and pnl != "0.0" and pnl != "0" else ""
+            pnl = t.get("realized_pnl") or t.get("pnl") or ""
+            pnl_info = f" | PnL: `€{pnl}`" if pnl and pnl not in ("0", "0.0", "0.00") else ""
             lines.append(f"{badge} *{sym}* @ `€{px}` (q: `{qty}`){pnl_info}\n  _{ts}_")
 
         return "\n".join(lines)
