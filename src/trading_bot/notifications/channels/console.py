@@ -5,6 +5,7 @@ and portfolio compounding milestones in terminal outputs.
 """
 
 import logging
+import os
 import sys
 from typing import Any, Optional
 from trading_bot.notifications.channels.base import BaseNotificationChannel
@@ -83,6 +84,16 @@ class ConsoleChannel(BaseNotificationChannel):
 
     def _render_trade(self, event: TradeExecutedPayload) -> None:
         is_buy = (event.side == OrderSide.BUY or str(event.side).upper() == "BUY")
+        redact_ci = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+        if redact_ci:
+            side_str = "BUY" if is_buy else "SELL"
+            print(
+                f"[{side_str}] {event.symbol} @ €{event.fill_price:,.2f} (Qty/Val/Balance: [REDACTED] in CI log)",
+                file=sys.stdout,
+                flush=True,
+            )
+            return
+
         pnl_str = ""
         if event.realized_pnl is not None:
             sign = "+" if event.realized_pnl >= 0 else ""
@@ -119,6 +130,14 @@ class ConsoleChannel(BaseNotificationChannel):
             )
 
     def _render_portfolio(self, event: PortfolioUpdatePayload) -> None:
+        if os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true":
+            print(
+                f"[PORTFOLIO] Equity: [REDACTED] | Cash: [REDACTED] | Trades: {event.total_trades_count}",
+                file=sys.stdout,
+                flush=True,
+            )
+            return
+
         net_profit = event.realized_pnl_cumulative + event.unrealized_pnl
         profit_color = "green" if net_profit >= 0 else "red"
         sign = "+" if net_profit >= 0 else ""

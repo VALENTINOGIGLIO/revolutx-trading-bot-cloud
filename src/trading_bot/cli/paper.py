@@ -383,6 +383,21 @@ def execute_pending_admin_commands(
                     )
 
 
+def _timeframe_to_timedelta(tf: str) -> timedelta:
+    """Parse timeframe string (e.g., '4h', '1h', '15m', '1d') into timedelta."""
+    s = (tf or "4h").strip().lower()
+    try:
+        if s.endswith("m"):
+            return timedelta(minutes=int(s[:-1]))
+        if s.endswith("h"):
+            return timedelta(hours=int(s[:-1]))
+        if s.endswith("d"):
+            return timedelta(days=int(s[:-1]))
+    except ValueError:
+        pass
+    return timedelta(hours=4)
+
+
 def run_paper(
     pair: str = "BTC/EUR",
     balance: float = 10.0,
@@ -404,6 +419,8 @@ def run_paper(
 ) -> Tuple[VirtualLedger, NotificationService]:
     """Execute paper or live trading engine loop."""
     load_dotenv()
+    is_ci_log = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+    tf_delta = _timeframe_to_timedelta(timeframe)
 
     # Determine if live execution is requested
     env_mode = os.getenv("TRADING_MODE", "").strip().upper()
@@ -499,15 +516,15 @@ def run_paper(
 
         if is_live:
             if revx_key and priv_file.exists():
-                print("[INFO] Initializing Revolut X Live Execution Engine (0.00% Maker Fee)...")
+                print("[INFO] Initializing Revolut X Live Execution Engine (MARKET 0.09% Taker Fee)...")
                 try:
                     live_exec = RevolutXLiveExecutor(
                         api_key=revx_key,
                         private_key_path=priv_file,
                         live=True,
-                        prefer_maker=True,
-                        fee_rate=Decimal("0.0000"),
-                        slippage=Decimal("0.0000"),
+                        prefer_maker=False,
+                        fee_rate=Decimal("0.0009"),
+                        slippage=Decimal("0.0002"),
                         min_notional=min_notional_dec,
                         notification_service=notif_service,
                     )
@@ -515,9 +532,15 @@ def run_paper(
                     real_eur = real_bals.get("EUR", Decimal("0.0"))
                     if real_eur > Decimal("0.0"):
                         ledger.cash = real_eur
-                        print(f"[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo reale disponibile: {real_eur:.2f} EUR (0.00% Commissioni Maker)")
+                        if is_ci_log:
+                            print("[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo reale sincronizzato ([REDACTED] in CI log).")
+                        else:
+                            print(f"[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo reale disponibile: {real_eur:.2f} EUR (0.09% Market Taker)")
                     else:
-                        print(f"[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo EUR non rilevato o 0.0; uso budget iniziale {ledger.cash:.2f} EUR")
+                        if is_ci_log:
+                            print("[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo EUR non rilevato o 0.0.")
+                        else:
+                            print(f"[LIVE TRADING ATTIVO] Connesso a Revolut X API. Saldo EUR non rilevato o 0.0; uso budget iniziale {ledger.cash:.2f} EUR")
 
                     for p_item in pair_list:
                         p_norm = normalize_symbol(p_item)
@@ -528,12 +551,15 @@ def run_paper(
                             if b_qty > Decimal("0.0"):
                                 pos = ledger.get_position(p_norm)
                                 pos.quantity = b_qty
-                                print(f"[LIVE TRADING] Rilevata posizione reale su {b_coin}: {b_qty}")
+                                if is_ci_log:
+                                    print(f"[LIVE TRADING] Rilevata posizione wallet su {b_coin} ([REDACTED] in CI log)")
+                                else:
+                                    print(f"[LIVE TRADING] Rilevata posizione reale su {b_coin}: {b_qty}")
                         except Exception:
                             pass
 
                     simulator = live_exec
-                    mode_label = "LIVE REAL TRADING (REVOLUT X - 0.00% MAKER FEE)"
+                    mode_label = "LIVE REAL TRADING (REVOLUT X - MARKET 0.09% TAKER)"
                 except Exception as live_err:
                     print(f"[ATTENZIONE] Inizializzazione Revolut X Live fallita: {live_err}. Fallback di sicurezza a Paper Trading.")
                     simulator = RevolutXLiveExecutor(
@@ -737,6 +763,9 @@ def run_paper(
                 if b_qty > Decimal("0.00001") and p_norm in strategies_by_pair:
                     strat = strategies_by_pair[p_norm]
                     entry_px = pos.average_entry_price if pos.average_entry_price > Decimal("0") else service.get_ticker(p_norm).price
+                    if (b_qty * entry_px) < min_notional_dec:
+                        # Ignore sub-min-notional dust so it never blocks new entries or triggers invalid sells
+                        continue
                     pos.average_entry_price = entry_px
                     pos.cost_basis = b_qty * entry_px
                     stop_dist = entry_px * Decimal("0.022")
@@ -790,6 +819,7 @@ def run_paper(
     current_iter = 0
     price_tracker: Dict[str, Decimal] = {}
     last_evaluated_candle_ts: Dict[str, Any] = {}
+    last_evaluated_closed_candle_ts: Dict[str, Any] = {}
     admin_cmd_queue = AdminCommandQueue()
     step_size_map: Dict[str, Decimal] = {p: resolve_coin_step_size(p) for p in pair_list}
     for extra_sym in ["BTC/EUR", "ETH/EUR", "SOL/EUR", "DOGE/EUR", "XRP/EUR", "BTC-EUR", "ETH-EUR", "SOL-EUR"]:
@@ -852,7 +882,8 @@ def run_paper(
                     if eur_val is not None:
                         real_cash = Decimal(str(eur_val))
                         if real_cash != ledger.cash:
-                            logger.info(f"Revolut X balance updated: {ledger.cash} -> {real_cash} EUR")
+                            if not is_ci_log:
+                                logger.info(f"Revolut X balance updated: {ledger.cash} -> {real_cash} EUR")
                             ledger.cash = real_cash
                 except Exception as sync_err:
                     logger.debug(f"Live balance sync check: {sync_err}")
@@ -862,10 +893,13 @@ def run_paper(
                 try:
                     dep_amount = simulator.check_auto_deposit(ledger=ledger)
                     if dep_amount:
-                        print(
-                            f"[{now_utc.strftime('%H:%M:%S')}] [AUTO-DEPOSIT DETECTOR] "
-                            f"Accreditati +{dep_amount:.2f} EUR! Nuovo saldo cash: {ledger.cash:.2f} EUR"
-                        )
+                        if is_ci_log:
+                            print(f"[{now_utc.strftime('%H:%M:%S')}] [AUTO-DEPOSIT DETECTOR] Nuovo deposito rilevato ([REDACTED] in CI log).")
+                        else:
+                            print(
+                                f"[{now_utc.strftime('%H:%M:%S')}] [AUTO-DEPOSIT DETECTOR] "
+                                f"Accreditati +{dep_amount:.2f} EUR! Nuovo saldo cash: {ledger.cash:.2f} EUR"
+                            )
                 except Exception as dep_err:
                     logger.debug(f"Auto-deposit detection check: {dep_err}")
 
@@ -925,16 +959,43 @@ def run_paper(
                     if dashboard and dash_server and p_item == primary_pair:
                         dash_server.state.add_candle(latest_candle)
 
-                    # 3. Strategy signal evaluation - evaluate live when 8/8 bells align or stops hit
+                    # 3. Strategy signal evaluation:
+                    #    - Open positions: evaluate live tick-by-tick so Hard Stop Loss / Chandelier Trailing fire immediately.
+                    #    - New BUY entries: evaluate ONLY on a freshly closed candle (<= 15m after candle close) to avoid intrabar fake breakouts.
                     c_ts = getattr(latest_candle, "timestamp", None)
                     is_new_candle = (p_norm not in last_evaluated_candle_ts) or (last_evaluated_candle_ts[p_norm] != c_ts)
                     if is_new_candle:
                         last_evaluated_candle_ts[p_norm] = c_ts
 
+                    pos_existing = ledger.get_position(p_norm)
+                    strat_has_pos = (
+                        strategy is not None
+                        and (strategy.get_position(p_disp) is not None or strategy.get_position(p_norm) is not None)
+                    )
+                    has_open_pos = strat_has_pos or ((pos_existing.quantity * current_price) >= min_notional_dec)
+
                     signal_res = None
                     if strategy is not None:
                         simulator.step_size = step_dec
-                        signal_res = strategy.on_candle(latest_candle, history, ledger)
+                        if has_open_pos:
+                            signal_res = strategy.on_candle(latest_candle, history, ledger)
+                        elif len(history) >= 2:
+                            closed_candle = history[-1]
+                            closed_ts = getattr(closed_candle, "timestamp", None)
+                            if closed_ts is not None:
+                                closed_ts_utc = (
+                                    closed_ts.replace(tzinfo=timezone.utc)
+                                    if closed_ts.tzinfo is None
+                                    else closed_ts.astimezone(timezone.utc)
+                                )
+                                closed_end = closed_ts_utc + tf_delta
+                                age_sec = (now_utc - closed_end).total_seconds()
+                                if (
+                                    0.0 <= age_sec <= 900.0
+                                    and last_evaluated_closed_candle_ts.get(p_norm) != closed_ts_utc
+                                ):
+                                    last_evaluated_closed_candle_ts[p_norm] = closed_ts_utc
+                                    signal_res = strategy.on_candle(closed_candle, history[:-1], ledger)
 
                     order_status_str = "IDLE" if not is_new_candle else "EVAL_IDLE"
                     if signal_res is not None:
@@ -961,6 +1022,14 @@ def run_paper(
                                     )
                             else:
                                 order_status_str += f" -> REJECTED: {exec_res.error_message}"
+                                if tg_listener is not None:
+                                    try:
+                                        tg_listener.api_client.send_message(
+                                            ADMIN_CHAT_ID,
+                                            f"⚠️ *Ordine automatico {getattr(signal_res.side, 'value', signal_res.side)} su {p_disp} rifiutato:*\n`{exec_res.error_message}`",
+                                        )
+                                    except Exception:
+                                        pass
                                 if strategy is not None:
                                     if getattr(signal_res.side, "value", str(signal_res.side)).upper() == "BUY":
                                         strategy._positions.pop(signal_res.symbol, None)
@@ -1108,12 +1177,19 @@ def run_paper(
                 )
 
             if current_iter % 6 == 1:
-                held_summary = ", ".join(f"{s}:{pos.quantity:.3f}" for s, pos in ledger.positions.items() if pos.quantity > 0) or "NONE"
-                net_profit = (ledger.realized_pnl if ledger else Decimal("0.0")) + (ledger.unrealized_pnl(price_tracker) if ledger else Decimal("0.0"))
-                print(
-                    f"[{now_utc.strftime('%H:%M:%S')}] PORTFOLIO STATUS | Equity: {equity:.2f} {currency} | "
-                    f"Cash: {ledger.cash:.2f} {currency} | Guadagni Netti: {net_profit:+.2f} {currency} | Open: [{held_summary}]"
-                )
+                if is_ci_log:
+                    open_syms = ", ".join(s for s, pos in ledger.positions.items() if (pos.quantity * (price_tracker.get(s) or Decimal("0"))) >= min_notional_dec) or "NONE"
+                    print(
+                        f"[{now_utc.strftime('%H:%M:%S')}] PORTFOLIO STATUS | Equity: [REDACTED] | "
+                        f"Cash: [REDACTED] | Open: [{open_syms}]"
+                    )
+                else:
+                    held_summary = ", ".join(f"{s}:{pos.quantity:.3f}" for s, pos in ledger.positions.items() if pos.quantity > 0) or "NONE"
+                    net_profit = (ledger.realized_pnl if ledger else Decimal("0.0")) + (ledger.unrealized_pnl(price_tracker) if ledger else Decimal("0.0"))
+                    print(
+                        f"[{now_utc.strftime('%H:%M:%S')}] PORTFOLIO STATUS | Equity: {equity:.2f} {currency} | "
+                        f"Cash: {ledger.cash:.2f} {currency} | Guadagni Netti: {net_profit:+.2f} {currency} | Open: [{held_summary}]"
+                    )
 
             # 5. Send periodic portfolio update notification
             if current_iter % 20 == 1:
@@ -1164,9 +1240,14 @@ def run_paper(
     print("                    PAPER TRADING SESSION SUMMARY                    ")
     print("=" * 70)
     final_eq = ledger.total_equity()
-    print(f"Initial Balance:       {balance:.2f} {currency}")
-    print(f"Final Total Equity:    {final_eq:.2f} {currency}")
-    print(f"Net Realized PnL:      {ledger.realized_pnl:+.2f} {currency}")
+    if is_ci_log:
+        print("Initial Balance:       [REDACTED]")
+        print("Final Total Equity:    [REDACTED]")
+        print("Net Realized PnL:      [REDACTED]")
+    else:
+        print(f"Initial Balance:       {balance:.2f} {currency}")
+        print(f"Final Total Equity:    {final_eq:.2f} {currency}")
+        print(f"Net Realized PnL:      {ledger.realized_pnl:+.2f} {currency}")
     print(f"Total Trades Executed: {len(ledger.trades)}")
     print("=" * 70)
 

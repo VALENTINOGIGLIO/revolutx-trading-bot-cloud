@@ -475,26 +475,30 @@ class RevolutXLiveExecutor(ExecutionSimulator):
     ) -> Dict[str, Any]:
         """
         Submit an order to Revolut X.
-        Supports 0.00% Maker Limit orders with execution_instructions=['post_only'].
+        Supports both Market orders (0.09% Taker fee, immediate fill) and
+        Limit orders (0.00% Maker post_only or allow_taker).
         """
         revx_symbol = to_revolut_symbol(symbol)
         side_lower = side.lower()
+        order_type_upper = order_type.upper()
         use_post_only = self.prefer_maker if post_only is None else post_only
 
         client_order_id = str(uuid.uuid4())
+        qty_str = format(quantity, "f")
+        price_str = format(price, "f")
 
-        if order_type.upper() == "LIMIT" or use_post_only:
+        if order_type_upper == "MARKET":
             config = {
-                "limit": {
-                    "price": str(price),
-                    "base_size": str(quantity),
-                    "execution_instructions": ["post_only"] if use_post_only else ["allow_taker"],
+                "market": {
+                    "base_size": qty_str,
                 }
             }
         else:
             config = {
-                "market": {
-                    "base_size": str(quantity),
+                "limit": {
+                    "price": price_str,
+                    "base_size": qty_str,
+                    "execution_instructions": ["post_only"] if use_post_only else ["allow_taker"],
                 }
             }
 
@@ -506,6 +510,113 @@ class RevolutXLiveExecutor(ExecutionSimulator):
         }
 
         return self._request("POST", "/orders", json_body=payload)
+
+    def get_order(self, order_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a single order's status and fill details from Revolut X."""
+        if not order_id:
+            return None
+        try:
+            res = self._request("GET", f"/orders/{order_id}")
+            if isinstance(res, dict):
+                data = res.get("data")
+                return data if isinstance(data, dict) else res
+        except Exception as ex:
+            logger.debug(f"Could not fetch Revolut X order {order_id}: {ex}")
+        return None
+
+    @staticmethod
+    def _extract_order_info(
+        resp: Any,
+    ) -> Tuple[Optional[str], str, Optional[Decimal], Optional[Decimal], Optional[str]]:
+        """Extract (order_id, status_lower, filled_qty, avg_fill_price, reject_reason) from API payload."""
+        if not isinstance(resp, dict):
+            return None, "", None, None, None
+        body = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        order_id = (
+            body.get("venue_order_id")
+            or body.get("order_id")
+            or body.get("id")
+            or resp.get("order_id")
+            or resp.get("id")
+        )
+        raw_status = body.get("state") or body.get("status") or resp.get("state") or resp.get("status") or ""
+        status_lower = str(raw_status).strip().lower()
+
+        filled_qty: Optional[Decimal] = None
+        for qty_key in ("filled_size", "executed_quantity", "filled_base_size"):
+            if body.get(qty_key) not in (None, "", "0", "0.0"):
+                try:
+                    val = Decimal(str(body[qty_key]))
+                    if val > Decimal("0"):
+                        filled_qty = val
+                        break
+                except (InvalidOperation, TypeError):
+                    pass
+
+        avg_px: Optional[Decimal] = None
+        for px_key in ("average_fill_price", "avg_fill_price", "executed_price"):
+            if body.get(px_key) not in (None, "", "0", "0.0"):
+                try:
+                    val = Decimal(str(body[px_key]))
+                    if val > Decimal("0"):
+                        avg_px = val
+                        break
+                except (InvalidOperation, TypeError):
+                    pass
+
+        reason = (
+            body.get("reject_reason")
+            or body.get("cancellation_reason")
+            or body.get("reason")
+            or body.get("message")
+        )
+        return (str(order_id) if order_id else None), status_lower, filled_qty, avg_px, (str(reason) if reason else None)
+
+    def _verify_live_order(
+        self,
+        resp: Any,
+        order_type: str,
+        expected_qty: Decimal,
+        fallback_price: Decimal,
+        max_polls: int = 4,
+        poll_interval_sec: float = 0.6,
+    ) -> Tuple[bool, Optional[str], Decimal, Decimal, Optional[str]]:
+        """Verify that a submitted Revolut X order was not asynchronously rejected."""
+        rejected_states = {"rejected", "cancelled", "canceled", "failed", "expired"}
+        filled_states = {"filled", "partially_filled", "done", "completed"}
+
+        order_id, status, filled_qty, avg_px, reason = self._extract_order_info(resp)
+        if status in rejected_states:
+            return False, order_id, expected_qty, fallback_price, f"Order {status} by Revolut X ({reason or 'no reason'})"
+
+        if status in filled_states:
+            return True, order_id, (filled_qty or expected_qty), (avg_px or fallback_price), None
+
+        # Poll GET /orders/{order_id} when status is pending_new or for MARKET orders to catch async rejections
+        should_poll = bool(order_id) and (status in ("", "pending_new", "pending") or order_type.upper() == "MARKET")
+        if should_poll and order_id:
+            for attempt in range(max_polls):
+                if attempt > 0 or status in ("pending_new", "pending"):
+                    time.sleep(poll_interval_sec)
+                details = self.get_order(order_id)
+                if details is None:
+                    # Endpoint unavailable (e.g., mocked transport without GET /orders/{id})
+                    break
+                _, poll_status, poll_qty, poll_px, poll_reason = self._extract_order_info(details)
+                if poll_status in rejected_states:
+                    return (
+                        False,
+                        order_id,
+                        expected_qty,
+                        fallback_price,
+                        f"Order {poll_status} by Revolut X ({poll_reason or 'async rejection'})",
+                    )
+                if poll_status in filled_states:
+                    return True, order_id, (poll_qty or expected_qty), (poll_px or fallback_price), None
+                if poll_status == "new" and order_type.upper() == "LIMIT":
+                    return True, order_id, expected_qty, fallback_price, None
+
+        return True, order_id, (filled_qty or expected_qty), (avg_px or fallback_price), None
 
     def cancel_order(self, order_id: str) -> Dict[str, Any]:
         """Cancel an active order on Revolut X."""
@@ -617,15 +728,41 @@ class RevolutXLiveExecutor(ExecutionSimulator):
                     quantity=qty,
                     price=raw_px,
                     order_type=order_type,
-                    post_only=self.prefer_maker,
+                    post_only=self.prefer_maker if order_type == "LIMIT" else False,
                 )
-                exec_id = resp.get("order_id") or resp.get("id") or order_id
-                fee = Decimal("0.00") if self.prefer_maker else self.calculate_fee(notional)
+                ok, verified_id, exec_qty, exec_px, verify_err = self._verify_live_order(
+                    resp=resp,
+                    order_type=order_type,
+                    expected_qty=qty,
+                    fallback_price=raw_px,
+                )
+                if not ok:
+                    err = f"Revolut X Live BUY rejected: {verify_err}"
+                    logger.error(err)
+                    return ExecutionResult(
+                        success=False,
+                        symbol=symbol,
+                        side="BUY",
+                        order_type=order_type,
+                        raw_price=raw_px,
+                        executed_price=exec_px,
+                        quantity=Decimal("0.0"),
+                        quote_notional=Decimal("0.0"),
+                        fee=Decimal("0.0"),
+                        fee_rate=self.fee_rate,
+                        slippage=self.slippage,
+                        error_message=err,
+                    )
+
+                exec_id = verified_id or order_id
+                exec_notional = exec_qty * exec_px
+                is_maker = (order_type == "LIMIT" and self.prefer_maker)
+                fee = Decimal("0.00") if is_maker else self.calculate_fee(exec_notional)
 
                 trade = ledger.record_buy(
                     symbol=symbol,
-                    quantity=qty,
-                    executed_price=raw_px,
+                    quantity=exec_qty,
+                    executed_price=exec_px,
                     fee=fee,
                     timestamp_ms=ts,
                     raw_price=raw_px,
@@ -643,9 +780,9 @@ class RevolutXLiveExecutor(ExecutionSimulator):
                     side="BUY",
                     order_type=order_type,
                     raw_price=raw_px,
-                    executed_price=raw_px,
-                    quantity=qty,
-                    quote_notional=notional,
+                    executed_price=exec_px,
+                    quantity=exec_qty,
+                    quote_notional=exec_notional,
                     fee=fee,
                     fee_rate=self.fee_rate,
                     slippage=self.slippage,
@@ -699,15 +836,41 @@ class RevolutXLiveExecutor(ExecutionSimulator):
                     quantity=qty,
                     price=raw_px,
                     order_type=order_type,
-                    post_only=self.prefer_maker,
+                    post_only=self.prefer_maker if order_type == "LIMIT" else False,
                 )
-                exec_id = resp.get("order_id") or resp.get("id") or order_id
-                fee = Decimal("0.00") if self.prefer_maker else self.calculate_fee(notional)
+                ok, verified_id, exec_qty, exec_px, verify_err = self._verify_live_order(
+                    resp=resp,
+                    order_type=order_type,
+                    expected_qty=qty,
+                    fallback_price=raw_px,
+                )
+                if not ok:
+                    err = f"Revolut X Live SELL rejected: {verify_err}"
+                    logger.error(err)
+                    return ExecutionResult(
+                        success=False,
+                        symbol=symbol,
+                        side="SELL",
+                        order_type=order_type,
+                        raw_price=raw_px,
+                        executed_price=exec_px,
+                        quantity=Decimal("0.0"),
+                        quote_notional=Decimal("0.0"),
+                        fee=Decimal("0.0"),
+                        fee_rate=self.fee_rate,
+                        slippage=self.slippage,
+                        error_message=err,
+                    )
+
+                exec_id = verified_id or order_id
+                exec_notional = exec_qty * exec_px
+                is_maker = (order_type == "LIMIT" and self.prefer_maker)
+                fee = Decimal("0.00") if is_maker else self.calculate_fee(exec_notional)
 
                 trade = ledger.record_sell(
                     symbol=symbol,
-                    quantity=qty,
-                    executed_price=raw_px,
+                    quantity=exec_qty,
+                    executed_price=exec_px,
                     fee=fee,
                     timestamp_ms=ts,
                     raw_price=raw_px,
@@ -726,9 +889,9 @@ class RevolutXLiveExecutor(ExecutionSimulator):
                     side="SELL",
                     order_type=order_type,
                     raw_price=raw_px,
-                    executed_price=raw_px,
-                    quantity=qty,
-                    quote_notional=notional,
+                    executed_price=exec_px,
+                    quantity=exec_qty,
+                    quote_notional=exec_notional,
                     fee=fee,
                     fee_rate=self.fee_rate,
                     slippage=self.slippage,

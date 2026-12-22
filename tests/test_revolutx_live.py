@@ -353,3 +353,127 @@ def test_revolutx_compounding_phase_at_50_eur():
     assert res.notional >= Decimal("39.00")
 
 
+def test_market_order_sent_as_market_not_post_only():
+    """Verify MARKET orders use order_configuration.market (no post_only) and 0.09% taker fee."""
+    order_received = {}
+
+    def post_handler(req):
+        nonlocal order_received
+        order_received = json.loads(req.content.decode("utf-8"))
+        return 200, {
+            "data": {
+                "venue_order_id": "revx_mkt_999",
+                "state": "pending_new",
+            }
+        }
+
+    def get_handler(req):
+        return 200, {
+            "data": {
+                "venue_order_id": "revx_mkt_999",
+                "state": "filled",
+                "filled_size": "0.0334",
+                "average_fill_price": "1475.10",
+            }
+        }
+
+    transport = MockTransport({
+        ("POST", "/api/1.0/orders"): post_handler,
+        ("GET", "/api/1.0/orders/revx_mkt_999"): get_handler,
+    })
+    client = httpx.Client(transport=transport)
+
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    priv_pem = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+    executor = RevolutXLiveExecutor(
+        api_key="mock_key",
+        private_key_pem=priv_pem,
+        http_client=client,
+        live=True,
+        prefer_maker=False,
+        step_size=Decimal("0.0001"),
+    )
+
+    ledger = VirtualLedger(initial_cash=Decimal("148.18"), quote_currency="EUR")
+    signal = OrderSignal(
+        symbol="ETH/EUR",
+        side=OrderSide.BUY,
+        target_quantity=Decimal("0.0334"),
+        order_type=OrderType.MARKET,
+    )
+
+    res = executor.execute(order=signal, current_price=Decimal("1474.94"), ledger=ledger)
+
+    assert res.success is True
+    assert "market" in order_received["order_configuration"]
+    assert "limit" not in order_received["order_configuration"]
+    assert order_received["order_configuration"]["market"]["base_size"] == "0.0334"
+    assert res.executed_price == Decimal("1475.10")
+    assert res.quantity == Decimal("0.0334")
+    assert res.fee == (Decimal("0.0334") * Decimal("1475.10") * REVOLUTX_TAKER_FEE_RATE)
+
+
+def test_async_rejected_order_does_not_create_phantom_position():
+    """Verify an async matching-engine rejection (HTTP 200 pending_new -> GET rejected) does not mutate ledger."""
+    def post_handler(req):
+        return 200, {
+            "data": {
+                "venue_order_id": "revx_rej_123",
+                "state": "pending_new",
+            }
+        }
+
+    def get_handler(req):
+        return 200, {
+            "data": {
+                "venue_order_id": "revx_rej_123",
+                "state": "rejected",
+                "reject_reason": "POST_ONLY_IMMEDIATE_MATCH",
+            }
+        }
+
+    transport = MockTransport({
+        ("POST", "/api/1.0/orders"): post_handler,
+        ("GET", "/api/1.0/orders/revx_rej_123"): get_handler,
+    })
+    client = httpx.Client(transport=transport)
+
+    priv_key = ed25519.Ed25519PrivateKey.generate()
+    priv_pem = priv_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+    executor = RevolutXLiveExecutor(
+        api_key="mock_key",
+        private_key_pem=priv_pem,
+        http_client=client,
+        live=True,
+        prefer_maker=True,
+        step_size=Decimal("0.0001"),
+    )
+
+    ledger = VirtualLedger(initial_cash=Decimal("148.18"), quote_currency="EUR")
+    signal = OrderSignal(
+        symbol="ETH/EUR",
+        side=OrderSide.BUY,
+        target_quantity=Decimal("0.0334"),
+        order_type=OrderType.LIMIT,
+    )
+
+    res = executor.execute(order=signal, current_price=Decimal("1474.94"), ledger=ledger)
+
+    assert res.success is False
+    assert "rejected" in (res.error_message or "").lower()
+    assert ledger.cash == Decimal("148.18")
+    assert ledger.get_position("ETH/EUR").quantity == Decimal("0.0")
+    assert len(ledger.trades) == 0
+
+
+
